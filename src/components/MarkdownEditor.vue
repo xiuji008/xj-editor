@@ -301,6 +301,15 @@
       </div>
     </teleport>
 
+    <!-- 图片点击放大查看器：缩放 / 旋转 / 多图切换 / 全屏 -->
+    <el-image-viewer
+      v-if="imageViewer.visible"
+      :url-list="imageViewer.urls"
+      :initial-index="imageViewer.index"
+      :hide-on-click-modal="true"
+      @close="imageViewer.visible = false"
+    />
+
     <!-- 插入链接弹窗：分别填写跳转链接与展示文本 -->
     <el-dialog
       v-model="linkDialog.visible"
@@ -358,6 +367,7 @@ import {
 } from '../utils/imageHosting'
 import {
   basename,
+  extname,
   resolvePath,
   toMdLocalUrl,
   fromMdLocalUrl,
@@ -365,7 +375,11 @@ import {
   fileToDataUrl,
   dataUrlToFile,
   isAbsolutePath,
+  classifyFile,
+  isTextExt,
+  formatSize,
 } from '../utils/fileUtils'
+import { getFileIconDef } from '../utils/fileIcons'
 import { getTextareaSelectionEndPos, getTextareaCaretPos } from '../utils/caret'
 import { useTextareaHistory } from '../utils/history'
 import { EMOJI_GROUPS, loadRecentEmojis, pushRecentEmoji, type EmojiGroup } from '../utils/emojiData'
@@ -565,6 +579,7 @@ const refreshPreview = async () => {
       // enhance 失败不影响基本预览
     }
     rewriteLocalImages(previewRef.value)
+    buildAttachmentCards(previewRef.value)
     updateToc()
     // 预览已按最新源码渲染完成：若期间没有更新的渲染请求，解除滚动同步暂停
     previewRenderPending = previewRenderTimer !== undefined
@@ -609,6 +624,129 @@ const rewriteLocalImages = (container: HTMLElement) => {
     if (!props.imageBaseDir && !isAbsolutePath(src)) return
     const abs = props.imageBaseDir ? resolvePath(props.imageBaseDir, src) : resolvePath('', src)
     img.setAttribute('src', toMdLocalUrl(abs))
+  })
+}
+
+// ========== 预览附件卡片 ==========
+/** 附件卡片渲染的文件类型（文本类 md/txt/html/json 保持普通链接、图片保持点击放大，不转卡片） */
+const ATTACH_CARD_KINDS = new Set(['pdf', 'office', 'archive', 'whiteboard', 'other'])
+/** FileKind -> 卡片上的中文类型说明 */
+const ATTACH_KIND_LABELS: Record<string, string> = {
+  pdf: 'PDF 文档',
+  office: 'Office 文档',
+  archive: '压缩包',
+  whiteboard: '白板文件',
+  other: '文件',
+}
+
+/**
+ * 附件「下载」：主进程弹保存对话框后 copyFile 流式复制（安装包等大文件不占内存）。
+ */
+const downloadAttachment = async (abs: string, card: HTMLElement | null) => {
+  if (!window.mdAPI?.saveAttachmentAs) {
+    ElMessage.warning('此功能仅在桌面应用中可用')
+    return
+  }
+  if (!abs) {
+    ElMessage.warning('无法解析附件路径，请检查链接是否指向已保存的本地文件')
+    return
+  }
+  const name = card?.querySelector('.md-attachment-card__name')?.textContent || basename(abs)
+  const res = await window.mdAPI.saveAttachmentAs({ sourcePath: abs, defaultName: name })
+  if (res.canceled) return
+  if (res.ok) ElMessage.success(`附件已保存到 ${res.filePath}`)
+  else ElMessage.error(res.error || '附件保存失败')
+}
+
+/** 构造附件类型图标 SVG（复用目录树的 fileIcons 品牌色底片 + 辨识字形） */
+const createAttachIcon = (ext: string, name: string): SVGSVGElement => {
+  const NS = 'http://www.w3.org/2000/svg'
+  const def = getFileIconDef(ext, name)
+  const svg = document.createElementNS(NS, 'svg')
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('width', '26')
+  svg.setAttribute('height', '26')
+  svg.setAttribute('aria-hidden', 'true')
+  svg.classList.add('md-attachment-card__icon')
+  const rect = document.createElementNS(NS, 'rect')
+  rect.setAttribute('width', '24')
+  rect.setAttribute('height', '24')
+  rect.setAttribute('rx', '5.5')
+  rect.setAttribute('fill', def.bg)
+  const glyph = document.createElementNS(NS, 'g')
+  glyph.innerHTML = def.glyph
+  svg.append(rect, glyph)
+  return svg
+}
+
+/**
+ * 将预览中指向本地附件文件（pdf / office / 压缩包 / 安装包等非文本类型）的
+ * 相对 / 绝对链接渲染为附件卡片：类型图标 + 文件名 + 大小 + 下载 / 打开按钮。
+ * 仅桌面端生效；浏览器预览保持普通链接形态。
+ */
+const buildAttachmentCards = (container: HTMLElement) => {
+  const mdApi = window.mdAPI
+  if (!mdApi) return
+  container.querySelectorAll('a[href]').forEach((anchor) => {
+    const a = anchor as HTMLAnchorElement
+    if (a.dataset.attachCard === '1') return
+    // 链接内的图片保持原有行为（点击打开链接 / 图片查看器）
+    if (a.querySelector('img')) return
+    const rawHref = a.getAttribute('href') || ''
+    if (!rawHref || /^(https?:|mailto:|tel:|#|mdlocal:|data:|file:)/i.test(rawHref)) return
+    let href = rawHref
+    try {
+      href = decodeURIComponent(rawHref)
+    } catch {
+      /* 保留原值 */
+    }
+    if (!props.imageBaseDir && !isAbsolutePath(href)) return
+    const abs = props.imageBaseDir ? resolvePath(props.imageBaseDir, href) : resolvePath('', href)
+    if (!abs) return
+    const ext = extname(abs).replace(/^\./, '').toLowerCase()
+    const kind = classifyFile(abs, isTextExt(ext))
+    if (!ATTACH_CARD_KINDS.has(kind)) return
+
+    const name = basename(abs)
+    const label = ATTACH_KIND_LABELS[kind] || '文件'
+
+    a.dataset.attachCard = '1'
+    a.dataset.abs = abs
+    a.classList.add('md-attachment-card')
+    a.removeAttribute('href')
+    a.textContent = ''
+
+    const body = document.createElement('span')
+    body.className = 'md-attachment-card__body'
+    const nameEl = document.createElement('span')
+    nameEl.className = 'md-attachment-card__name'
+    nameEl.textContent = a.title || name
+    const metaEl = document.createElement('span')
+    metaEl.className = 'md-attachment-card__meta'
+    metaEl.textContent = label
+    body.append(nameEl, metaEl)
+
+    const actions = document.createElement('span')
+    actions.className = 'md-attachment-card__actions'
+    const dlBtn = document.createElement('button')
+    dlBtn.type = 'button'
+    dlBtn.className = 'md-attachment-card__btn md-attachment-card__btn--download'
+    dlBtn.dataset.action = 'download'
+    dlBtn.textContent = '下载'
+    const openBtn = document.createElement('button')
+    openBtn.type = 'button'
+    openBtn.className = 'md-attachment-card__btn'
+    openBtn.dataset.action = 'open'
+    openBtn.textContent = '打开'
+    actions.append(dlBtn, openBtn)
+
+    a.append(createAttachIcon(ext, name), body, actions)
+
+    // 异步补文件大小（读不到就只显示类型）
+    mdApi.statPath(abs).then((stat) => {
+      if (!stat.ok || typeof stat.size !== 'number') return
+      metaEl.textContent = `${label} · ${formatSize(stat.size)}`
+    })
   })
 }
 
@@ -690,8 +828,30 @@ const onPreviewScroll = (e: Event) => {
  */
 const onPreviewClick = (e: MouseEvent) => {
   const target = e.target as HTMLElement
+  // 附件卡片按钮：下载（另存为）/ 打开（应用内预览）
+  const attachBtn = target.closest?.('.md-attachment-card__btn') as HTMLElement | null
+  if (attachBtn) {
+    e.preventDefault()
+    e.stopPropagation()
+    const card = attachBtn.closest('.md-attachment-card') as HTMLElement | null
+    const abs = card?.getAttribute('data-abs') || ''
+    if (attachBtn.dataset.action === 'download') {
+      downloadAttachment(abs, card)
+    } else if (abs) {
+      emit('open-file', abs)
+    }
+    return
+  }
   const anchor = target.closest?.('a')
-  if (!anchor) return
+  if (!anchor) {
+    // 图片不在链接内时点击放大；链接内的图片保持链接跳转行为
+    const img = target.closest?.('img') as HTMLImageElement | null
+    if (img && (img.currentSrc || img.src)) {
+      e.preventDefault()
+      openImageViewer(img)
+    }
+    return
+  }
   const href = anchor.getAttribute('href') || ''
   if (/^(https?:|mailto:|tel:)/i.test(href)) {
     // 阻止 Electron 窗口内导航，改用系统默认浏览器打开
@@ -707,6 +867,12 @@ const onPreviewClick = (e: MouseEvent) => {
   }
   if (/^(#|mdlocal:|data:)/i.test(href)) return
   e.preventDefault()
+  // 附件卡片主体：直接用渲染时解析好的绝对路径打开
+  if (anchor.classList.contains('md-attachment-card')) {
+    const abs = anchor.getAttribute('data-abs')
+    if (abs) emit('open-file', abs)
+    return
+  }
   const abs = props.imageBaseDir ? resolvePath(props.imageBaseDir, href) : href
   if (abs) emit('open-file', abs)
 }
@@ -847,6 +1013,38 @@ const insertImage = async () => {
     ElMessage.error(`图片插入失败：${err?.message || '未知错误'}`)
   } finally {
     insertImageBusy.value = false
+  }
+}
+
+/* ========== 插入附件 ========== */
+
+/**
+ * 插入附件：
+ * 选择任意文件（安装包 / 压缩包 / Office 等），复制到当前文件同级目录的 attachments 文件夹
+ * （重名自动加"副本"后缀），插入 attachments/文件名 相对链接。
+ * 预览中该链接会渲染为附件卡片，可「下载」另存或「打开」进应用内预览。
+ */
+const insertAttachment = async () => {
+  if (!window.mdAPI) {
+    ElMessage.warning('此功能仅在桌面应用中可用')
+    return
+  }
+  if (!props.imageBaseDir) {
+    ElMessage.warning('当前文件尚未保存，请先保存文件后再插入附件')
+    return
+  }
+  try {
+    // 不限文件类型（dialog:selectAttachment 无 filters），安装包等任意文件均可
+    const pick = await window.mdAPI.selectAttachment()
+    if (pick.canceled || !pick.filePath) return
+    // 确保 attachments 目录存在（已存在时 createDir 返回 error，忽略即可）
+    await window.mdAPI.createDir(props.imageBaseDir, 'attachments')
+    const copied = await window.mdAPI.copyPath({ srcPath: pick.filePath, destDir: joinPath(props.imageBaseDir, 'attachments') })
+    if (!copied.ok || !copied.name) throw new Error(copied.error || '复制附件失败')
+    insertMarkdown(`\n[${copied.name}](attachments/${encodeURI(copied.name)})\n`)
+    ElMessage.success(`已插入附件 ${copied.name}（已复制到 attachments 文件夹）`)
+  } catch (err: any) {
+    ElMessage.error(`附件插入失败：${err?.message || '未知错误'}`)
   }
 }
 
@@ -1050,6 +1248,7 @@ const inlineItems: ToolbarItem[] = [
   { key: 'link', label: '链接', title: '链接', action: insertLink },
   { key: 'table', label: '表格', title: '插入表格', action: insertTable },
   { key: 'image', label: '图片', title: '插入图片', action: insertImage },
+  { key: 'attachment', label: '附件', title: '插入附件（复制到文档同级 attachments 文件夹）', action: insertAttachment },
   {
     key: 'docx',
     label: '转Word',
@@ -1608,6 +1807,29 @@ function onGenerateDiagramClick() {
   const text = getSelectionText()
   askAiVisible.value = false
   if (text.trim()) emit('generate-diagram', text)
+}
+
+/* ========== 预览图片点击放大查看器 ========== */
+const imageViewer = ref<{ visible: boolean; urls: string[]; index: number }>({
+  visible: false,
+  urls: [],
+  index: 0,
+})
+
+/** 点击预览中的图片：收集预览内全部图片并打开大图查看器（可缩放 / 旋转 / 切换） */
+function openImageViewer(img: HTMLImageElement) {
+  const container = previewInnerRef.value
+  if (!container) return
+  const urls: string[] = []
+  let index = 0
+  container.querySelectorAll('img').forEach((el) => {
+    const src = (el as HTMLImageElement).currentSrc || (el as HTMLImageElement).src || ''
+    if (!src) return
+    if (el === img) index = urls.length
+    urls.push(src)
+  })
+  if (urls.length === 0) return
+  imageViewer.value = { visible: true, urls, index }
 }
 
 /* ========== 预览右键菜单：图片 / 图表另存为 ========== */
@@ -2282,6 +2504,11 @@ html:not(.dark) .source-textarea {
 .markdown-body :deep(img) {
   max-width: 100%;
   border-radius: 8px;
+  /* 点击放大提示：非链接内的图片显示放大光标 */
+  cursor: zoom-in;
+}
+.markdown-body :deep(a img) {
+  cursor: pointer;
 }
 
 .markdown-body :deep(.md-figure) {
@@ -2640,5 +2867,86 @@ html:not(.dark) .source-textarea {
 
 .emoji-picker__item:hover {
   background: var(--el-fill-color, #f5f7fa);
+}
+</style>
+
+<!-- 预览附件卡片：DOM 由 JS 动态创建（无 scoped 属性），须用全局样式 -->
+<style>
+.md-attachment-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 480px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color-light);
+  border-radius: 10px;
+  background: var(--bg-color-white);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.md-attachment-card:hover {
+  border-color: var(--el-color-primary, #409eff);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.md-attachment-card__icon {
+  display: block;
+  flex-shrink: 0;
+}
+
+.md-attachment-card__body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.md-attachment-card__name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-color-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-attachment-card__meta {
+  font-size: 12px;
+  color: var(--text-color-secondary);
+}
+
+.md-attachment-card__actions {
+  flex-shrink: 0;
+  display: flex;
+  gap: 6px;
+}
+
+.md-attachment-card__btn {
+  border: 1px solid var(--border-color-light);
+  background: transparent;
+  color: var(--text-color-regular);
+  font-size: 12px;
+  line-height: 1;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.md-attachment-card__btn:hover {
+  color: var(--el-color-primary, #409eff);
+  border-color: var(--el-color-primary, #409eff);
+}
+
+.md-attachment-card__btn--download {
+  color: var(--el-color-primary, #409eff);
+  border-color: var(--el-color-primary, #409eff);
+}
+
+.md-attachment-card__btn--download:hover {
+  background: var(--el-color-primary-light-9, #ecf5ff);
 }
 </style>

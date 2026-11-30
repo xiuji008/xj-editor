@@ -72,6 +72,8 @@ interface MdAPI {
   focusFile: (filePath: string) => Promise<{ ok: boolean; id?: number; error?: string }>
   // 文件
   openFile: () => Promise<{ canceled: boolean; filePath?: string; content?: string }>
+  /** 选择附件：不限文件类型（安装包等任意文件均可嵌入） */
+  selectAttachment: () => Promise<{ canceled: boolean; filePath?: string }>
   openDirectory: (payload?: {
     /** 对话框标题 */
     title?: string
@@ -168,6 +170,7 @@ interface MdAPI {
   createDir: (dirPath: string, dirName: string) => Promise<{ ok: boolean; path?: string; error?: string }>
   deletePath: (filePath: string) => Promise<{ ok: boolean; error?: string }>
   copyPath: (args: { srcPath: string; destDir: string }) => Promise<{ ok: boolean; path?: string; name?: string; error?: string }>
+  movePath: (args: { srcPath: string; destDir: string }) => Promise<{ ok: boolean; path?: string; name?: string; sameDir?: boolean; error?: string }>
   // 暂存文件（内置草稿本，不在目录树中展示）
   getScratchFile: () => Promise<{ ok: boolean; path?: string; error?: string }>
   /** 打开暂存区并占用编辑归属：已被其它窗口打开时 locked 为 true */
@@ -187,6 +190,9 @@ interface MdAPI {
       | { type: 'data'; dataUrl: string }
     defaultName?: string
   }) => Promise<{ canceled: boolean; filePath?: string; ok?: boolean; error?: string }>
+  /** 附件另存为：主进程弹保存对话框后 copyFile 流式复制（安装包等大文件不占内存） */
+  saveAttachmentAs: (payload: { sourcePath: string; defaultName?: string }) =>
+    Promise<{ canceled: boolean; filePath?: string; ok?: boolean; error?: string }>
   // 系统
   revealFile: (filePath: string) => void
   openWithDefault: (filePath: string) => Promise<{ ok: boolean; error?: string }>

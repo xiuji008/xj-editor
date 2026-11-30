@@ -68,6 +68,8 @@ contextBridge.exposeInMainWorld('mdAPI', {
   focusFile: (filePath) => ipcRenderer.invoke('window:focusFile', { filePath }),
   // 文件
   openFile: () => ipcRenderer.invoke('dialog:open'),
+  // 选择附件：不限文件类型（安装包等任意文件均可嵌入）
+  selectAttachment: () => ipcRenderer.invoke('dialog:selectAttachment'),
   openDirectory: (payload) => ipcRenderer.invoke('dialog:openDirectory', payload),
   selectImages: () => ipcRenderer.invoke('dialog:selectImages'),
   readDir: (dirPath) => ipcRenderer.invoke('dir:read', { dirPath }),
@@ -103,6 +105,7 @@ contextBridge.exposeInMainWorld('mdAPI', {
   createDir: (dirPath, dirName) => ipcRenderer.invoke('dir:create', { dirPath, dirName }),
   deletePath: (filePath) => ipcRenderer.invoke('file:delete', { filePath }),
   copyPath: ({ srcPath, destDir }) => ipcRenderer.invoke('file:copy', { srcPath, destDir }),
+  movePath: ({ srcPath, destDir }) => ipcRenderer.invoke('file:move', { srcPath, destDir }),
   // 暂存文件（内置草稿本，不在目录树中展示）
   getScratchFile: () => ipcRenderer.invoke('scratch:get'),
   // 打开暂存区并占用编辑归属（已被其它窗口打开时返回 locked）
@@ -116,6 +119,8 @@ contextBridge.exposeInMainWorld('mdAPI', {
   importImages: (sourcePaths, targetDir) => ipcRenderer.invoke('image:import', { sourcePaths, targetDir }),
   saveImageData: (dataUrl, targetDir, fileName) => ipcRenderer.invoke('image:saveData', { dataUrl, targetDir, fileName }),
   saveImageAs: (payload) => ipcRenderer.invoke('image:saveAs', payload),
+  // 附件另存为：选择保存位置后由主进程 copyFile 流式复制（安装包等大文件不占内存）
+  saveAttachmentAs: (payload) => ipcRenderer.invoke('attachment:saveAs', payload),
   // 系统
   revealFile: (filePath) => ipcRenderer.invoke('shell:reveal', { filePath }),
   openWithDefault: (filePath) => ipcRenderer.invoke('shell:openPath', { filePath }),

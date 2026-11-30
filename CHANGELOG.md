@@ -3,6 +3,18 @@
 > 每次修改记录一行：二级标题日期    内容：改了啥 。
 
 
+## 2026-11-30
+
+-   插入附件的文件选择弹框不再限制文件类型：新增主进程 IPC `dialog:selectAttachment`（showOpenDialog 不带 filters，任意文件均可选中，安装包 exe/msi 等不再需要手动切换「所有文件」过滤器），preload / env.d.ts 暴露 selectAttachment，「插入附件」改用该接口；「打开文件」(dialog:open) 原有类型过滤不受影响
+
+-   目录树拖拽语义调整：树内从一个文件夹拖到另一个文件夹由「复制」改为「移动」（悬停时鼠标显示移动光标，源目录节点随之消失），拖到电脑上其它文件夹 / 桌面仍是复制。实现：树节点 dragstart 时记录拖拽源路径，放置时用拖入文件路径集合与记录比对区分「树内拖拽（移动）」与「外部拖入（复制）」，不一致自动清除记录防误判；按住 Alt 树内拖拽可强制复制。主进程新增 `file:move` IPC（fsp.rename，跨盘 EXDEV 自动回退复制后删源；目标存在同名报错；目录禁止移入自身/子目录；原地放置视为无操作），preload / env.d.ts 同步 movePath；移动成功同时刷新源目录与目标目录，若移动的是当前打开文件同步更新路径与标题。vue-tsc 0 新错
+
+-   Markdown 支持嵌入附件（安装包等任意文件可在预览页下载）：工具栏新增「附件」按钮——选择任意文件后复制到当前文档同级 `attachments/` 文件夹（重名自动加副本后缀），光标处插入 `attachments/文件名` 相对链接；预览中指向本地非文本文件（pdf / office / 压缩包 / 安装包等，md/txt/html/json 及图片保持原行为）的链接渲染为附件卡片：fileIcons 品牌色类型图标 + 文件名 + 类型与文件大小（statPath 异步补齐）+「下载 / 打开」按钮，点击卡片主体或「打开」进应用内预览，「下载」经主进程新 IPC `attachment:saveAs` 弹保存对话框后 `copyFile` 流式复制（大文件不读入内存）。改动：main.cjs / preload.cjs / env.d.ts 新增 saveAttachmentAs，MarkdownEditor.vue 新增 insertAttachment / buildAttachmentCards / downloadAttachment 与全局卡片样式（明暗主题变量适配）；浏览器预览端无 mdAPI 时保持普通链接形态。vue-tsc 0 新错
+
+-   修复目录树右键「新建文件」弹框中文件名无法修改（输入/删除无反应）：根因是 `ElMessageBox` 的 `message` 为一次性 VNode，`h(ElInput, { modelValue: state.name })` 把初始字符串固化进 props，输入虽更新了 reactive 状态但 VNode 不重渲染。改为用函数式组件 `h(() => h('div', ...))` 包裹整个弹框内容，输入框与文件类型下拉的 modelValue 随状态重渲染；附带修复切换文件类型时同步替换扩展名不回显的问题。vue-tsc 0 新错；dev 浏览器端到端验证：输入、Backspace 删除、切换 .txt 自动补扩展名、空名校验均正常
+
+-   Markdown 预览图片支持点击放大查看：点击预览区内的图片（非链接内）弹出 Element Plus `el-image-viewer` 全屏查看器，工具栏支持放大/缩小、顺/逆时针旋转、上/下切换（预览内全部图片构成切换列表，从被点击那张开始）、全屏，滚轮缩放、Esc 或点击遮罩关闭；点击光标 zoom-in 提示（链接内图片保持 pointer 原有跳转行为不受影响）。实现：MarkdownEditor.vue 新增 imageViewer 状态与 openImageViewer（遍历 previewInner img 取 currentSrc/src 收集列表），onPreviewClick 在无 anchor 分支拦截 img 点击（含 PlantUML 等生成图），模板在预览右键菜单旁挂 `<el-image-viewer :url-list :initial-index :hide-on-click-modal @close>`；read_lints 0 错 + @babel/parser(script, typescript) / vue compiler-sfc compileTemplate 校验 OK
+
 ## 2026-11-13
 
 -   修复拖入 md 文档点生成报「An object could not be cloned」：根因=agent.run 的 provider 参数直接传了 Vue reactive Proxy（ref 包装的厂商配置对象），Electron IPC 结构化克隆不支持 Proxy，任何一次生成都必挂（与是否拖材料无关）。修复=发送前 JSON.parse(JSON.stringify()) 拷成纯对象再过 IPC；排查其余 IPC 调用点（messages 历史、toolResult.data、skills 参数）均为新建纯对象无泄漏

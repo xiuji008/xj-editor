@@ -1618,31 +1618,48 @@ const onTreeNodeClick = async (data: TreeNode) => {
 }
 
 /**
- * 目录树节点开始拖拽：写入节点路径信息，供右侧 AI 面板接收为引用文件。
- * 文件与文件夹均可拖拽，文件夹在放置时会自动展开为可解析的文件。
- */
-/**
  * 目录树节点开始拖拽：交由主进程发起系统级文件拖拽，
- * 可直接拖到桌面 / 资源管理器 / 任意文件夹，效果与复制一致
+ * 可直接拖到桌面 / 资源管理器 / 任意文件夹（对外为复制）；
+ * 树内放置时按拖入路径集合识别为移动。
  * @param e 拖拽事件
  * @param node 目录树节点
  */
+/** 本次从目录树发起的系统拖拽的节点路径集合（用于区分树内移动与外部拖入复制） */
+let treeDragPaths: string[] = []
+
 function onTreeNodeDragStart(e: DragEvent, node: TreeNode) {
   if (!node?.path) return
   // 阻止 Chromium 的页面内拖拽，改由主进程发起系统文件拖拽
   e.preventDefault()
+  treeDragPaths = [normPath(node.path)]
   window.mdAPI?.startFileDrag([node.path])
 }
 
-/* ========== 系统文件拖入目录树（从桌面 / 资源管理器复制进来） ========== */
+/**
+ * 判断当前拖入的是否为树内发起的拖拽（拖入路径与 dragstart 记录一致）。
+ * 不一致说明是外部文件拖入（或上次拖拽未落回页面），顺带清除记录避免误判。
+ */
+function isTreeInnerDrag(e: DragEvent): boolean {
+  if (!treeDragPaths.length) return false
+  const paths = Array.from(e.dataTransfer?.files || [])
+    .map(resolveDroppedFilePath)
+    .filter((p): p is string => !!p)
+    .map(normPath)
+  const same = paths.length === treeDragPaths.length && paths.every((p) => treeDragPaths.includes(p))
+  if (!same) treeDragPaths = []
+  return same
+}
+
+/* ========== 系统文件拖入目录树（树内移动 / 外部复制进来） ========== */
 /** 当前拖拽悬停的目录树节点路径（用于放置高亮） */
 const dropTargetPath = ref('')
 
-/** 拖拽悬停节点：声明为复制操作并高亮目标节点 */
+/** 拖拽悬停节点：树内拖拽为移动（Alt 强制复制），外部拖入为复制，并高亮目标节点 */
 function onTreeDragOver(e: DragEvent, node: TreeNode) {
   if (!hasSystemFiles(e)) return
   e.preventDefault()
-  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  const move = isTreeInnerDrag(e) && !e.altKey
+  if (e.dataTransfer) e.dataTransfer.dropEffect = move ? 'move' : 'copy'
   if (dropTargetPath.value !== normPath(node.path)) dropTargetPath.value = normPath(node.path)
 }
 
@@ -1654,54 +1671,81 @@ function onTreeDragLeave(e: DragEvent) {
   dropTargetPath.value = ''
 }
 
-/** 拖到某个目录树节点：文件夹节点复制到自身，文件节点复制到其所在目录 */
+/** 拖到某个目录树节点：树内拖拽移动到目标（Alt 强制复制），外部拖入复制；文件夹落自身，文件落其所在目录 */
 async function onTreeNodeDrop(e: DragEvent, node: TreeNode) {
   dropTargetPath.value = ''
   if (!hasSystemFiles(e)) return
+  const move = isTreeInnerDrag(e) && !e.altKey
   const destDir = node.isDirectory ? node.path : dirname(node.path)
-  await importDroppedFiles(e, destDir)
+  await importDroppedFiles(e, destDir, move)
 }
 
-/** 拖拽悬停在目录树空白区域：声明为复制操作并清除节点高亮 */
+/** 拖拽悬停在目录树空白区域：声明放置效果并清除节点高亮 */
 function onTreeRootDragOver(e: DragEvent) {
   if (!hasSystemFiles(e)) return
-  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  const move = isTreeInnerDrag(e) && !e.altKey
+  if (e.dataTransfer) e.dataTransfer.dropEffect = move ? 'move' : 'copy'
   dropTargetPath.value = ''
 }
 
-/** 拖到目录树空白区域：复制到根目录 */
+/** 拖到目录树空白区域：树内拖拽移动到根目录（Alt 强制复制），外部拖入复制到根目录 */
 async function onTreeRootDrop(e: DragEvent) {
   dropTargetPath.value = ''
   if (!hasSystemFiles(e)) return
-  await importDroppedFiles(e, openedDir.value || '')
+  const move = isTreeInnerDrag(e) && !e.altKey
+  await importDroppedFiles(e, openedDir.value || '', move)
 }
 
 /**
- * 把系统拖入的文件 / 文件夹逐个复制到目标目录并刷新目录树。
+ * 把系统拖入的文件 / 文件夹逐个放置到目标目录并刷新目录树。
  * @param e 拖拽事件
  * @param destDir 目标目录（为空时忽略本次拖入）
+ * @param move true = 树内拖拽移动；false = 外部拖入复制
  */
-async function importDroppedFiles(e: DragEvent, destDir: string) {
+async function importDroppedFiles(e: DragEvent, destDir: string, move = false) {
   if (!window.mdAPI || !destDir) return
   const files = Array.from(e.dataTransfer?.files || [])
   const paths = files.map(resolveDroppedFilePath).filter((p): p is string => !!p)
   if (!paths.length) return
+  // 本次拖放已结束，清除树内拖拽记录
+  treeDragPaths = []
   const errors: string[] = []
   let okCount = 0
+  const movedPaths = new Map<string, string>()
   for (const srcPath of paths) {
-    // 跳过把目录拖进它自身
+    // 跳过把目录拖进它自身 / 原地放置
     if (normPath(srcPath) === normPath(destDir)) continue
+    if (move && dirname(normPath(srcPath)) === normPath(destDir)) continue
     try {
-      const res = await window.mdAPI.copyPath({ srcPath, destDir })
-      if (res?.ok) okCount++
-      else errors.push(`${basename(srcPath)}：${res?.error || '未知错误'}`)
+      const res = move
+        ? await window.mdAPI.movePath({ srcPath, destDir })
+        : await window.mdAPI.copyPath({ srcPath, destDir })
+      if (res?.ok) {
+        okCount++
+        if (move && res.path) movedPaths.set(normPath(srcPath), res.path)
+      } else {
+        errors.push(`${basename(srcPath)}：${res?.error || '未知错误'}`)
+      }
     } catch (err) {
       errors.push(`${basename(srcPath)}：${err instanceof Error ? err.message : String(err)}`)
     }
   }
   refreshTreeDir(destDir)
-  if (okCount > 0) ElMessage.success(`已复制 ${okCount} 项到 ${basename(destDir) || destDir}`)
-  if (errors.length) ElMessage.error(`部分复制失败：${errors.join('；')}`)
+  if (move) {
+    for (const srcPath of paths) {
+      const srcDir = dirname(srcPath)
+      if (normPath(srcDir) !== normPath(destDir)) refreshTreeDir(srcDir)
+    }
+    // 移动的是当前打开的文件时，同步更新路径与标题
+    const newCurrent = movedPaths.get(normPath(currentPath.value))
+    if (newCurrent) {
+      currentPath.value = newCurrent
+      updateTitle()
+      refreshSingleFileTree()
+    }
+  }
+  if (okCount > 0) ElMessage.success(`${move ? '已移动' : '已复制'} ${okCount} 项到 ${basename(destDir) || destDir}`)
+  if (errors.length) ElMessage.error(`部分${move ? '移动' : '复制'}失败：${errors.join('；')}`)
 }
 
 /** 记录目录展开状态（用于重启后恢复目录树） */
@@ -2099,7 +2143,9 @@ async function createFileAt(node: TreeNode) {
     confirmButtonText: '创建',
     cancelButtonText: '取消',
     customStyle: { maxWidth: '360px' },
-    message: h('div', { style: 'display:flex;flex-direction:column;gap:12px;padding-top:4px;' }, [
+    // 用函数式组件包裹：message 是一次性 VNode，直接写 modelValue: state.name
+    // 会把初始值烤进 props，输入/删除无法回显；函数式组件内访问 reactive 状态才能重渲染
+    message: h(() => h('div', { style: 'display:flex;flex-direction:column;gap:12px;padding-top:4px;' }, [
       h(ElInput, {
         modelValue: state.name,
         'onUpdate:modelValue': (v: string) => (state.name = v),
@@ -2120,7 +2166,7 @@ async function createFileAt(node: TreeNode) {
           }
         },
       }, () => NEW_FILE_TYPES.map((t) => h(ElOption, { key: t.ext, label: `${t.label}（${t.ext}）`, value: t.ext }))),
-    ]),
+    ])),
     beforeClose: (action: string, _ctx: unknown, done: () => void) => {
       if (action !== 'confirm') {
         done()

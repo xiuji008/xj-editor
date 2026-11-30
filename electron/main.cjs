@@ -714,6 +714,16 @@ ipcMain.handle('dialog:open', async (event) => {
   return { canceled: false, filePath: result.filePaths[0] }
 })
 
+// 选择附件（不限文件类型：安装包等任意文件均可作为附件嵌入）
+ipcMain.handle('dialog:selectAttachment', async (event) => {
+  const result = await dialog.showOpenDialog(winOfEvent(event), {
+    title: '选择附件',
+    properties: ['openFile'],
+  })
+  if (result.canceled || result.filePaths.length === 0) return { canceled: true }
+  return { canceled: false, filePath: result.filePaths[0] }
+})
+
 // 打开目录（可选：自定义标题与起始路径）
 ipcMain.handle('dialog:openDirectory', async (event, payload = {}) => {
   const result = await dialog.showOpenDialog(winOfEvent(event), {
@@ -1359,6 +1369,45 @@ ipcMain.handle('file:copy', async (_event, { srcPath, destDir }) => {
   }
 })
 
+// 移动文件 / 文件夹到目标目录（跨盘时自动回退为复制后删除源）
+ipcMain.handle('file:move', async (_event, { srcPath, destDir }) => {
+  try {
+    if (!srcPath || !destDir) return { ok: false, error: '参数不完整' }
+    if (!fs.existsSync(srcPath)) return { ok: false, error: '源文件不存在' }
+    if (!fs.existsSync(destDir)) return { ok: false, error: '目标目录不存在' }
+    const stat = await fsp.stat(srcPath)
+    // 目录不能移动到自身或其子目录内
+    if (stat.isDirectory()) {
+      const srcNorm = path.resolve(srcPath)
+      const destNorm = path.resolve(destDir)
+      if (destNorm === srcNorm || destNorm.startsWith(srcNorm + path.sep)) {
+        return { ok: false, error: '不能移动到自身或其子目录内' }
+      }
+    }
+    // 已在目标目录中：视为无操作
+    if (path.resolve(path.dirname(srcPath)) === path.resolve(destDir)) {
+      return { ok: true, path: srcPath, name: path.basename(srcPath), sameDir: true }
+    }
+    const dest = path.join(destDir, path.basename(srcPath))
+    if (fs.existsSync(dest)) return { ok: false, error: '目标位置已存在同名文件 / 文件夹' }
+    try {
+      await fsp.rename(srcPath, dest)
+    } catch (err) {
+      // 跨盘移动（EXDEV）：先复制到目标盘，再删除源
+      if (err && err.code === 'EXDEV') {
+        if (stat.isDirectory()) await fsp.cp(srcPath, dest, { recursive: true })
+        else await fsp.copyFile(srcPath, dest)
+        await fsp.rm(srcPath, { recursive: true, force: true })
+      } else {
+        throw err
+      }
+    }
+    return { ok: true, path: dest, name: path.basename(dest) }
+  } catch (err) {
+    return { ok: false, error: err.message }
+  }
+})
+
 // 新建文件夹
 ipcMain.handle('dir:create', async (_event, { dirPath, dirName }) => {
   try {
@@ -1697,6 +1746,26 @@ ipcMain.handle('image:saveAs', async (event, { source, defaultName } = {}) => {
     if (result.canceled || !result.filePath) return { canceled: true }
     await fsp.writeFile(result.filePath, buffer)
     return { canceled: false, filePath: result.filePath }
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) }
+  }
+})
+
+// ==================== 附件另存为（预览附件卡片「下载」） ====================
+// 与 image:saveAs 不同：附件多为上百 MB 的安装包，不走 Buffer 读入内存，
+// 而是先弹保存对话框，再由主进程 copyFile 直接流式复制。
+ipcMain.handle('attachment:saveAs', async (event, { sourcePath, defaultName } = {}) => {
+  try {
+    if (!sourcePath || !fs.existsSync(sourcePath)) {
+      return { ok: false, error: '附件文件不存在或已被移动 / 删除' }
+    }
+    const result = await dialog.showSaveDialog(winOfEvent(event), {
+      title: '附件另存为',
+      defaultPath: defaultName || path.basename(sourcePath),
+    })
+    if (result.canceled || !result.filePath) return { canceled: true }
+    await fsp.copyFile(sourcePath, result.filePath)
+    return { ok: true, filePath: result.filePath }
   } catch (err) {
     return { ok: false, error: err && err.message ? err.message : String(err) }
   }
